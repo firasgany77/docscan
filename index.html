@@ -188,10 +188,10 @@ const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
 const toBlob=(c,t,q)=>new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej(new Error('encode')),t,q));
 const fmt=b=>b<1048576?Math.max(1,Math.round(b/1024))+' KB':(b/1048576).toFixed(1)+' MB';
 
-const QUAL={s:{side:1500,q:.6,l:'Small'},m:{side:2100,q:.75,l:'Balanced'},h:{side:2900,q:.88,l:'High'}};
+const QUAL={s:{side:1800,q:.72,l:'Small'},m:{side:2600,q:.82,l:'Balanced'},h:{side:3400,q:.9,l:'High'}};
 const SIZES={a4:{d:[595.28,841.89],l:'A4'},letter:{d:[612,792],l:'Letter'},fit:{d:null,l:'Fit to page'}};
 const FILTERS=[['magic','Magic'],['orig','Original'],['gray','Grayscale'],['bw','B&W']];
-const MAXSRC=3000;
+const MAXSRC=4096;
 
 const defName=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');return `Scan ${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}.${p(d.getMinutes())}`};
 const st={name:defName(),size:'a4',qual:'m',filter:'magic'};
@@ -272,57 +272,127 @@ function maxf(G,w,h){const O=new Float32Array(G.length);for(let y=0;y<h;y++)for(
 function morph(m,w,h,dil){const o=new Uint8Array(m.length);for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x,a=m[i],l=x?m[i-1]:a,r=x<w-1?m[i+1]:a,u=y?m[i-w]:a,d=y<h-1?m[i+w]:a;o[i]=dil?(a|l|r|u|d):(a&l&r&u&d)}return o}
 
 /* ---------- edge detection ---------- */
+function fitSides(inside,w,h,q,diag){
+  // for each side, march inward from outside the paper and record the first paper pixel: outer edge only
+  const cxm=q.reduce((t,p)=>t+p[0],0)/4,cym=q.reduce((t,p)=>t+p[1],0)/4,M=diag*.035,lines=[];
+  for(let k=0;k<4;k++){
+    const a=q[k],b=q[(k+1)%4],dx=b[0]-a[0],dy=b[1]-a[1],len=Math.hypot(dx,dy)||1,ux=dx/len,uy=dy/len;
+    let nx=uy,ny=-ux;const mx0=(a[0]+b[0])/2,my0=(a[1]+b[1])/2;if((mx0-cxm)*nx+(my0-cym)*ny<0){nx=-nx;ny=-ny}
+    let P=[];
+    for(let s=0;s<=80;s++){const t=.1+.8*s/80,px=a[0]+dx*t,py=a[1]+dy*t;
+      for(let d=M;d>=-M;d-=.5){const x=px+nx*d,y=py+ny*d,xi=x|0,yi=y|0;if(xi<0||yi<0||xi>=w||yi>=h)continue;if(inside(xi+yi*w)){P.push([x,y]);break}}}
+    let L=null;
+    for(let it=0;it<3;it++){
+      if(P.length<15)return null;
+      let sx=0,sy=0,sxx=0,syy=0,sxy=0;for(const[x,y]of P){sx+=x;sy+=y;sxx+=x*x;syy+=y*y;sxy+=x*y}
+      const c=P.length,mx=sx/c,my=sy/c,th=.5*Math.atan2(2*(sxy/c-mx*my),(sxx/c-mx*mx)-(syy/c-my*my));
+      L=[mx,my,Math.cos(th),Math.sin(th)];
+      const res=P.map(([x,y])=>Math.abs((x-mx)*L[3]-(y-my)*L[2])),srt=[...res].sort((u,v)=>u-v),cut=Math.max(1.5,srt[Math.floor(srt.length*.7)]*2);
+      P=P.filter((_,i)=>res[i]<=cut);
+    }
+    lines.push(L);
+  }
+  const out=[];
+  for(let k=0;k<4;k++){
+    const[x1,y1,a1,b1]=lines[(k+3)%4],[x2,y2,a2,b2]=lines[k],den=a1*b2-b1*a2;
+    if(Math.abs(den)<.05)return null;
+    const t=((x2-x1)*b2-(y2-y1)*a2)/den,p=[x1+a1*t,y1+b1*t];
+    if(dist(p,q[k])>diag*.08)return null;
+    out.push(p);
+  }
+  return out;
+}
 function detect(src){
-  const W=src.width,H=src.height,s=Math.min(1,300/Math.max(W,H)),w=Math.max(4,Math.round(W*s)),h=Math.max(4,Math.round(H*s)),n=w*h;
+  const W=src.width,H=src.height,s=Math.min(1,480/Math.max(W,H)),w=Math.max(4,Math.round(W*s)),h=Math.max(4,Math.round(H*s)),n=w*h;
   const c=mk(w,h),x=cx(c);x.drawImage(src,0,0,w,h);const d=x.getImageData(0,0,w,h).data;free(c);
-  let L=new Float32Array(n);for(let i=0,j=0;i<n;i++,j+=4)L[i]=.299*d[j]+.587*d[j+1]+.114*d[j+2];
+  let L=new Float32Array(n);
+  for(let i=0,j=0;i<n;i++,j+=4){const r=d[j],g=d[j+1],b=d[j+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b);L[i]=.299*r+.587*g+.114*b-.35*(mx-mn)}
   L=blurf(blurf(L,w,h),w,h);
-  const hist=new Float64Array(256);let sum=0;for(let i=0;i<n;i++){hist[L[i]|0]++}
+  const hist=new Float64Array(256);let sum=0;for(let i=0;i<n;i++){hist[Math.max(0,Math.min(255,L[i]|0))]++}
   for(let t=0;t<256;t++)sum+=t*hist[t];
   let sB=0,wB=0,best=-1,th=128;
   for(let t=0;t<256;t++){wB+=hist[t];if(!wB)continue;const wF=n-wB;if(!wF)break;sB+=t*hist[t];const v=wB*wF*(sB/wB-(sum-sB)/wF)**2;if(v>best){best=v;th=t}}
   let m=new Uint8Array(n);for(let i=0;i<n;i++)m[i]=L[i]>th?1:0;
   m=morph(m,w,h,0);m=morph(m,w,h,0);m=morph(m,w,h,1);m=morph(m,w,h,1);
-  const seen=new Uint8Array(n),Q=new Int32Array(n);let top=null;
+  const lab=new Int32Array(n),Q=new Int32Array(n);let top=null,id=0;
   for(let i0=0;i0<n;i0++){
-    if(!m[i0]||seen[i0])continue;
-    let hd=0,tl=0,a=0,mins=1e9,maxs=-1e9,mind=1e9,maxd=-1e9,TL,TR,BR,BL;Q[tl++]=i0;seen[i0]=1;
+    if(!m[i0]||lab[i0])continue;id++;
+    let hd=0,tl=0,a=0,mins=1e9,maxs=-1e9,mind=1e9,maxd=-1e9,TL,TR,BR,BL;Q[tl++]=i0;lab[i0]=id;
     while(hd<tl){const i=Q[hd++],px=i%w,py=(i/w)|0,S=px+py,D=px-py;a++;
       if(S<mins){mins=S;TL=[px,py]}if(S>maxs){maxs=S;BR=[px+1,py+1]}if(D>maxd){maxd=D;TR=[px+1,py]}if(D<mind){mind=D;BL=[px,py+1]}
-      if(px>0&&m[i-1]&&!seen[i-1]){seen[i-1]=1;Q[tl++]=i-1}
-      if(px<w-1&&m[i+1]&&!seen[i+1]){seen[i+1]=1;Q[tl++]=i+1}
-      if(py>0&&m[i-w]&&!seen[i-w]){seen[i-w]=1;Q[tl++]=i-w}
-      if(py<h-1&&m[i+w]&&!seen[i+w]){seen[i+w]=1;Q[tl++]=i+w}}
-    if(!top||a>top.a)top={a,q:[TL,TR,BR,BL]};
+      if(px>0&&m[i-1]&&!lab[i-1]){lab[i-1]=id;Q[tl++]=i-1}
+      if(px<w-1&&m[i+1]&&!lab[i+1]){lab[i+1]=id;Q[tl++]=i+1}
+      if(py>0&&m[i-w]&&!lab[i-w]){lab[i-w]=id;Q[tl++]=i-w}
+      if(py<h-1&&m[i+w]&&!lab[i+w]){lab[i+w]=id;Q[tl++]=i+w}}
+    if(!top||a>top.a)top={a,id,q:[TL,TR,BR,BL]};
   }
   if(!top||top.a<n*.1||top.a>n*.97)return null;
-  const quad=top.q.map(([px,py])=>[Math.min(W,px/s),Math.min(H,py/s)]);
+  let q=top.q;
+  const f=fitSides(i=>lab[i]===top.id,w,h,q,Math.hypot(w,h));if(f)q=f;
+  // pull corners 0.4% toward the centre so no table shows at the edges
+  const cx0=q.reduce((t,p)=>t+p[0],0)/4,cy0=q.reduce((t,p)=>t+p[1],0)/4;
+  const quad=q.map(([px,py])=>[Math.max(0,Math.min(W,(px+(cx0-px)*.006)/s)),Math.max(0,Math.min(H,(py+(cy0-py)*.006)/s))]);
   return area(quad)>W*H*.08?quad:null;
 }
 
 /* ---------- enhancement ---------- */
-function background(L,w,h){
-  const bs=Math.max(8,Math.round(Math.max(w,h)/48)),gw=Math.ceil(w/bs),gh=Math.ceil(h/bs);
-  let G=new Float32Array(gw*gh);
-  for(let y=0;y<h;y++){const gy=((y/bs)|0)*gw,r=y*w;for(let x=0;x<w;x++){const k=gy+((x/bs)|0),v=L[r+x];if(v>G[k])G[k]=v}}
-  G=blurf(blurf(maxf(G,gw,gh),gw,gh),gw,gh);
+function blockBg(Ch,w,h,bs){
+  const gw=Math.ceil(w/bs),gh=Math.ceil(h/bs);let G=new Float32Array(gw*gh);
+  for(let y=0;y<h;y++){const gy=((y/bs)|0)*gw,r=y*w;for(let x=0;x<w;x++){const k=gy+((x/bs)|0),v=Ch[r+x];if(v>G[k])G[k]=v}}
+  return{G:blurf(blurf(maxf(G,gw,gh),gw,gh),gw,gh),gw,gh};
+}
+function upsample(G,gw,gh,bs,w,h){
   const B=new Float32Array(w*h),X0=new Int32Array(w),X1=new Int32Array(w),FX=new Float32Array(w);
   for(let x=0;x<w;x++){let g=(x+.5)/bs-.5;g=g<0?0:g>gw-1?gw-1:g;X0[x]=g|0;X1[x]=Math.min(gw-1,X0[x]+1);FX[x]=g-X0[x]}
   for(let y=0;y<h;y++){let g=(y+.5)/bs-.5;g=g<0?0:g>gh-1?gh-1:g;const y0=g|0,y1=Math.min(gh-1,y0+1),fy=g-y0,r0=y0*gw,r1=y1*gw,r=y*w;
     for(let x=0;x<w;x++){const t=G[r0+X0[x]]+(G[r0+X1[x]]-G[r0+X0[x]])*FX[x],u=G[r1+X0[x]]+(G[r1+X1[x]]-G[r1+X0[x]])*FX[x];B[r+x]=t+(u-t)*fy}}
   return B;
 }
+function background(L,w,h){const bs=Math.max(8,Math.round(Math.max(w,h)/48)),{G,gw,gh}=blockBg(L,w,h,bs);return upsample(G,gw,gh,bs,w,h)}
+function boxBlur(src,w,h,r){
+  const tmp=new Float32Array(src.length),out=new Float32Array(src.length),dv=2*r+1;
+  for(let y=0;y<h;y++){const o=y*w;let s=0;for(let x=-r;x<=r;x++)s+=src[o+(x<0?0:x>=w?w-1:x)];
+    for(let x=0;x<w;x++){tmp[o+x]=s/dv;const a=x+r+1,b=x-r;s+=src[o+(a>=w?w-1:a)]-src[o+(b<0?0:b)]}}
+  for(let x=0;x<w;x++){let s=0;for(let y=-r;y<=r;y++)s+=tmp[(y<0?0:y>=h?h-1:y)*w+x];
+    for(let y=0;y<h;y++){out[y*w+x]=s/dv;const a=y+r+1,b=y-r;s+=tmp[(a>=h?h-1:a)*w+x]-tmp[(b<0?0:b)*w+x]}}
+  return out;
+}
+// Removes colour casts (warm lamp, shade) so bare paper comes out neutral white.
+// Each block's paper colour = mean of its brightest pixels; each area uses the brightest paper within 2 blocks,
+// so a tint that changes across the page is followed closely while printed colours keep their hue.
+function castFix(p,w,h){
+  const bs=Math.max(16,Math.round(Math.max(w,h)/28)),gw=Math.ceil(w/bs),gh=Math.ceil(h/bs),N=gw*gh;
+  const mx=new Float32Array(N),S=[new Float64Array(N),new Float64Array(N),new Float64Array(N)],cnt=new Float64Array(N);
+  for(let y=0;y<h;y++){const gy=((y/bs)|0)*gw;for(let x=0,j=y*w*4;x<w;x++,j+=4){const l=.299*p[j]+.587*p[j+1]+.114*p[j+2],k=gy+((x/bs)|0);if(l>mx[k])mx[k]=l}}
+  for(let y=0;y<h;y++){const gy=((y/bs)|0)*gw;for(let x=0,j=y*w*4;x<w;x++,j+=4){const l=.299*p[j]+.587*p[j+1]+.114*p[j+2],k=gy+((x/bs)|0);if(l>=mx[k]-14){S[0][k]+=p[j];S[1][k]+=p[j+1];S[2][k]+=p[j+2];cnt[k]++}}}
+  const P=[0,1,2].map(c=>{const a=new Float32Array(N);for(let k=0;k<N;k++)a[k]=S[c][k]/Math.max(1,cnt[k]);return a});
+  const Lb=new Float32Array(N);for(let k=0;k<N;k++)Lb[k]=.299*P[0][k]+.587*P[1][k]+.114*P[2][k];
+  const R=2,t=new Int32Array(N),ix=new Int32Array(N);
+  for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){let bi=y*gw+x;for(let d=-R;d<=R;d++){const xx=x+d;if(xx>=0&&xx<gw&&Lb[y*gw+xx]>Lb[bi])bi=y*gw+xx}t[y*gw+x]=bi}
+  for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){let bi=t[y*gw+x];for(let d=-R;d<=R;d++){const yy=y+d;if(yy>=0&&yy<gh){const c=t[yy*gw+x];if(Lb[c]>Lb[bi])bi=c}}ix[y*gw+x]=bi}
+  const Gn=[0,1,2].map(c=>{const a=new Float32Array(N);for(let k=0;k<N;k++){const r=ix[k];let g=Lb[r]/Math.max(8,P[c][r]);a[k]=g<.75?.75:g>1.45?1.45:g}return blurf(blurf(a,gw,gh),gw,gh)});
+  const X0=new Int32Array(w),X1=new Int32Array(w),FX=new Float32Array(w);
+  for(let x=0;x<w;x++){let g=(x+.5)/bs-.5;g=g<0?0:g>gw-1?gw-1:g;X0[x]=g|0;X1[x]=Math.min(gw-1,X0[x]+1);FX[x]=g-X0[x]}
+  for(let y=0;y<h;y++){let g=(y+.5)/bs-.5;g=g<0?0:g>gh-1?gh-1:g;const y0=g|0,y1=Math.min(gh-1,y0+1),fy=g-y0,r0=y0*gw,r1=y1*gw;
+    for(let x=0,j=y*w*4;x<w;x++,j+=4)for(let c=0;c<3;c++){const G=Gn[c],a=G[r0+X0[x]]+(G[r0+X1[x]]-G[r0+X0[x]])*FX[x],u=G[r1+X0[x]]+(G[r1+X1[x]]-G[r1+X0[x]])*FX[x];p[j+c]*=a+(u-a)*fy}}
+}
+const TONE=(()=>{const t=new Uint8ClampedArray(512);for(let v=0;v<512;v++){const x=Math.max(0,Math.min(1,(v-34)/(244-34)));t[v]=255*x**1.3}return t})();
+const tone=v=>TONE[v<0?0:v>511?511:v|0];
 function enhance(img,mode){
   if(mode==='orig')return img;
-  const{width:w,height:h,data:p}=img,n=w*h,L=new Float32Array(n);
+  const{width:w,height:h,data:p}=img,n=w*h;
+  if(mode==='magic')castFix(p,w,h);
+  const L=new Float32Array(n);
   for(let i=0,j=0;i<n;i++,j+=4)L[i]=.299*p[j]+.587*p[j+1]+.114*p[j+2];
   const B=background(L,w,h);
+  // unsharp mask: radius grows with page size so text edges get crisper at any resolution
+  const r=Math.max(1,Math.round(Math.max(w,h)/1300)),S=boxBlur(boxBlur(L,w,h,r),w,h,r),amt=mode==='bw'?1.1:.85;
   for(let i=0,j=0;i<n;i++,j+=4){
-    const k=255/Math.max(B[i],30);
+    const k=255/Math.max(B[i],30),det=(L[i]-S[i])*amt;
     if(mode==='magic'){
-      let r=p[j]*k,g=p[j+1]*k,b=p[j+2]*k;const l=.299*r+.587*g+.114*b;
-      p[j]=(l+(r-l)*1.3-28)*1.22;p[j+1]=(l+(g-l)*1.3-28)*1.22;p[j+2]=(l+(b-l)*1.3-28)*1.22;
-    }else{const v=L[i]*k;p[j]=p[j+1]=p[j+2]=mode==='gray'?(v-28)*1.22:(v-158)*5.2}
+      const r0=(p[j]+det)*k,g0=(p[j+1]+det)*k,b0=(p[j+2]+det)*k,l=.299*r0+.587*g0+.114*b0;
+      p[j]=tone(l+(r0-l)*1.2);p[j+1]=tone(l+(g0-l)*1.2);p[j+2]=tone(l+(b0-l)*1.2);
+    }else{const v=(L[i]+det)*k;p[j]=p[j+1]=p[j+2]=mode==='gray'?tone(v):(v-150)*4.6}
   }
   return img;
 }
